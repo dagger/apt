@@ -1,0 +1,5 @@
+# The apt-dev module holds this repository's checks: run them with
+# `dagger check`.
+[modules.apt-dev]
+source = ".dagger/modules/apt-dev"
+main = true

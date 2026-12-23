@@ -1,0 +1,260 @@
+"""
+Debian and Ubuntu root filesystems built from APT repositories, with one cached
+step for each package.
+
+apt resolves which .deb files to install. Each .deb is then downloaded and
+unpacked on its own, the unpacked packages are merged, and dpkg configures them
+on the target platform.
+"""
+type Apt {
+  let arch: String!
+  let sources: String!
+  let containerSources: String
+  let packages: [String!]!
+  let extraRepositories: [String!]!
+  let extraKeys: [File!]!
+  let enableApt: Boolean!
+
+  new(
+    """
+    Debian architecture, such as amd64 or arm64. GOARCH names work too.
+    Default: the engine's architecture.
+    """
+    arch: String = null,
+    """
+    APT sources to install from, as deb822 paragraphs. Each needs a Signed-By.
+    The Debian and Ubuntu archive keys are at
+    /usr/share/keyrings/debian-archive-keyring.gpg and
+    /usr/share/keyrings/ubuntu-archive-keyring.gpg.
+    """
+    sources: String!,
+    """
+    APT sources to write into the container when enableApt is set, when they
+    should differ from sources.
+    """
+    containerSources: String = null,
+    """
+    Packages to install: names, or name=version pins such as resolve returns.
+    """
+    packages: [String!]! = [],
+    """
+    More repositories, each a one-line "deb [options] URI suite component..."
+    entry or a deb822 paragraph. One without Signed-By is verified with
+    extraKeys. Credentials in their URLs appear in traces, and with enableApt are
+    written into the container.
+    """
+    extraRepositories: [String!]! = [],
+    """
+    Signing keys of the extraRepositories, ASCII-armored or binary. A Signed-By
+    path such as /etc/apt/keyrings/docker.asc stands for the key whose file name
+    is the same without the extension (docker.asc, docker.gpg).
+    """
+    extraKeys: [File!]! = [],
+    """
+    Include apt, its sources and keys, and the record of which packages were
+    installed as dependencies, so that apt-get works in the container. apt-get
+    needs ca-certificates in packages to use https:// repositories.
+    """
+    enableApt: Boolean! = false,
+  ) {
+    self.arch = debArch(arch ?? platformArch(defaultPlatform))
+    self.sources = sources
+    self.containerSources = containerSources
+    self.packages = packages
+    self.extraRepositories = extraRepositories
+    self.extraKeys = extraKeys
+    self.enableApt = enableApt
+    self
+  }
+
+  """
+  A container with the Base system (the Essential packages) and the requested
+  packages installed and configured.
+  """
+  container: Container! @cache(policy: FunctionCachePolicy.PerSession) {
+    let plan = planned(withBase: true, apt: enableApt)
+    let base = configured(merged(skeleton, plan.base), plan.base)
+    let root = if (plan.app.isEmpty and !enableApt) {
+      base
+    } else {
+      let tree = if (plan.app.isEmpty) { base } else { installed(base, plan.app, plan.early) }
+      if (enableApt) {
+        configured(
+          withKeys(tree),
+          preinsts: [],
+          aptSources: rendered(parseSources(containerSources ?? sources), false),
+          extraSources: rendered(extra, true),
+          extendedStates: plan.extendedStates,
+          keyPaths: keys.map { k => keyPath(k) }.join(" "),
+        )
+      } else {
+        configured(tree, [])
+      }
+    }
+    Dagger.container(platform: platformFor(arch))
+      .withRootfs(root)
+      .withEnvVariable("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+  }
+
+  """
+  The files of the requested packages and their dependencies, unpacked onto
+  merged-/usr links. There is no Base system, no dpkg database and no maintainer
+  script, so this suits sysroots and copying files out.
+  """
+  directory: Directory! @cache(policy: FunctionCachePolicy.PerSession) {
+    let plan = planned(withBase: false, apt: false)
+    # Merging sets the root's mtime to the time of the build, and so does removing
+    # the dpkg database for var/lib. Only a process can set them back.
+    helper
+      .withDirectory("/out", merged(skeleton, plan.app))
+      .withExec(["bash", "-c", "rm -rf /out/var/lib/dpkg && touch -h -m -d @1700000000 /out /out/var/lib"])
+      .directory("/out")
+  }
+
+  """
+  Every package container would install, as name=version pins. Pass them back as
+  packages to install the same versions again.
+  """
+  resolve: [String!]! @cache(policy: FunctionCachePolicy.PerSession) {
+    let plan = planned(withBase: true, apt: enableApt)
+    (plan.base + plan.app).map { p => p.name + "=" + p.version }.sort
+  }
+
+  let planned(withBase: Boolean!, apt: Boolean!): AptPlan! {
+    aptPlan(arch, parseSources(sources), extra, keys, packages, withBase, apt)
+  }
+
+  let extra: [AptSource!]! {
+    extraRepositories.flatMap { repository => parseSources(repository) }
+  }
+
+  let keys: [AptKey!]! {
+    namedKeys(extraKeys)
+  }
+
+  """
+  The sources files written into the container.
+  """
+  let rendered(entries: [AptSource!]!, areExtra: Boolean!): String! {
+    entries
+      .filter { s => s.enabled }
+      .map { s =>
+        let signedBy = if (areExtra) { withExtraKeys(s, keys) } else { signedByWithKeys(s, keys) }
+        renderSource(s, s.uris, s.architectures, signedBy)
+      }
+      .join("\n")
+  }
+
+  let withKeys(root: Directory!): Directory! {
+    # 420 is 0644.
+    keys.reduce(root) { tree, k => tree.withFile(keyPath(k).trimPrefix("/"), k.file, permissions: 420) }
+  }
+
+  let skeleton: Directory! {
+    helper
+      .withMountedFile("/opt/skel.sh", currentModule.source.file("scripts/skel.sh"))
+      .withEnvVariable("ARCH", arch)
+      .withExec(["bash", "/opt/skel.sh"])
+      .directory("/out/skel")
+  }
+
+  """
+  One package's files. The step is the same for every use of the .deb, so each
+  is unpacked once.
+  """
+  let unpacked(package: ResolvedPackage!): Directory! {
+    helper
+      .withMountedFile("/opt/unpack.sh", currentModule.source.file("scripts/unpack.sh"))
+      .withMountedFile("/in/pkg.deb", http(package.url, checksum: "sha256:" + package.sha256, name: package.filename))
+      .withExec(["bash", "/opt/unpack.sh"])
+      .directory("/out/root")
+  }
+
+  let merged(root: Directory!, added: [ResolvedPackage!]!): Directory! {
+    added.sortBy { p => p.name }.reduce(root) { tree, p => tree.withDirectory("/", unpacked(p)) }
+  }
+
+  """
+  base with the added packages' files, after their preinsts. As with dpkg, a
+  preinst runs while its own package's files are not there yet, so that it can
+  divert another package's file, or clear a directory its package then fills.
+  The exceptions are the packages in early.
+  """
+  let installed(base: Directory!, added: [ResolvedPackage!]!, early: [String!]!): Directory! {
+    # Merging the packages among themselves first keeps the layers under Base few.
+    let files = merged(Dagger.directory, added)
+    # What dpkg knows about the packages when their preinsts run.
+    let known = base.withDirectory("/", files, include: ["var/lib/dpkg/**"])
+    let scripted = known.glob("var/lib/dpkg/info/*.preinst").map { path => path.replaceMatches(`^.*/|(?::[^/]*)?\.preinst$`, "") }
+    if (!added.any { p => scripted.contains(p.name) }) {
+      base.withDirectory("/", files)
+    } else {
+      let late = added.filter { p => scripted.contains(p.name) and !early.contains(p.name) }
+      let lateNames = late.map { p => p.name }
+      let present = added.filter { p => !lateNames.contains(p.name) }
+      maintainer(known.withDirectory("/", merged(Dagger.directory, present)), added)
+        .withEnvVariable("MODE", "preinst")
+        .withExec(configureScript)
+        .rootfs
+        .withDirectory("/", merged(Dagger.directory, late))
+    }
+  }
+
+  """
+  A container on the target platform, to run the preinsts of the given packages
+  in tree.
+  """
+  let maintainer(tree: Directory!, preinsts: [ResolvedPackage!]!): Container! {
+    Dagger.container(platform: platformFor(arch))
+      .withRootfs(tree)
+      .withEnvVariable("ARCH", arch)
+      .withEnvVariable("ORDER", preinsts.map { p => p.name }.join(" "))
+  }
+
+  let configureScript: [String!]! {
+    ["/usr/bin/bash", "-c", currentModule.source.file("scripts/configure.sh").contents, "configure.sh"]
+  }
+
+  let configured(
+    tree: Directory!,
+    preinsts: [ResolvedPackage!]!,
+    aptSources: String! = "",
+    extraSources: String! = "",
+    extendedStates: String! = "",
+    keyPaths: String! = "",
+  ): Directory! {
+    maintainer(tree, preinsts)
+      .withEnvVariable("APT_SOURCES", aptSources)
+      .withEnvVariable("APT_EXTRA_SOURCES", extraSources)
+      .withEnvVariable("APT_STATES", extendedStates)
+      .withEnvVariable("APT_KEYS", keyPaths)
+      .withExec(configureScript)
+      .rootfs
+  }
+}
+
+let platformArch(platform: String!): String! {
+  platform.split("/")[1]!
+}
+
+let debArch(name: String!): String! {
+  case (name) {
+    "arm" => "armhf"
+    "386" => "i386"
+    "ppc64le" => "ppc64el"
+    "mips64le" => "mips64el"
+    else => name
+  }
+}
+
+let platformFor(arch: String!): Platform! {
+  let platform = case (arch) {
+    "armhf" => "linux/arm/v7"
+    "armel" => "linux/arm/v5"
+    "i386" => "linux/386"
+    "ppc64el" => "linux/ppc64le"
+    "mips64el" => "linux/mips64le"
+    else => "linux/" + arch
+  }
+  platform :: Platform!
+}

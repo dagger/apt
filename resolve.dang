@@ -1,0 +1,262 @@
+# The resolver: apt itself, in a pinned helper container on the engine's platform.
+# It only decides which .deb files to install. Nothing else in the module knows
+# how it decides.
+
+"""
+One package apt would install.
+"""
+type ResolvedPackage {
+  name: String!
+  version: String!
+  arch: String!
+  url: String!
+  sha256: String!
+  filename: String!
+}
+
+"""
+What one resolve found. base is the Base system and app is what the requested
+packages add to it, both in apt's installation order.
+"""
+type AptPlan {
+  base: [ResolvedPackage!]!
+  app: [ResolvedPackage!]!
+  """
+  /var/lib/apt/extended_states, which records the packages installed as
+  dependencies. Empty unless apt is included.
+  """
+  extendedStates: String!
+  """
+  The names of the app packages that another one Pre-Depends on, directly or not.
+  Their files have to be in place when the preinsts run.
+  """
+  early: [String!]!
+}
+
+"""
+One binary package index that a repository's InRelease lists.
+"""
+type AptIndex {
+  url: String!
+  """
+  Where the index goes in the local mirror, and where its by-hash copy goes
+  ("" when the repository has none).
+  """
+  path: String!
+  byHashPath: String!
+  sha256: String!
+}
+
+"""
+apt and dpkg come from this image, whatever the target distribution and
+architecture.
+"""
+let helper: Container! {
+  Dagger.container(platform: defaultPlatform)
+    .from("docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979")
+}
+
+"""
+The entry as the resolver reads it: binary packages only, with $(ARCH) filled in
+as apt fills it in.
+"""
+let forResolver(source: AptSource!, arch: String!): AptSource! {
+  let expanded(values: [String!]!): [String!]! { values.map { v => v.replace("$(ARCH)", arch) } }
+  AptSource(
+    types: ["deb"],
+    uris: expanded(source.uris),
+    suites: expanded(source.suites),
+    components: source.components,
+    architectures: source.architectures,
+    signedBy: source.signedBy,
+    enabled: source.enabled,
+    options: source.options,
+  )
+}
+
+"""
+Resolve packages from the sources. With withBase, first resolve the Base
+system (the Essential packages, plus apt itself when apt is set) and resolve
+packages on top of it. Otherwise resolve them against an empty system.
+"""
+let aptPlan(
+  arch: String!,
+  sources: [AptSource!]!,
+  extraSources: [AptSource!]!,
+  keys: [AptKey!]!,
+  packages: [String!]!,
+  withBase: Boolean!,
+  apt: Boolean!,
+): AptPlan! {
+  packages.each { spec =>
+    if (!spec.containsMatch(`^[^-\s]\S*$`)) {
+      raise `invalid package: ${spec}`
+    }
+  }
+
+  let entries = sources.map { s => {{source: s, signedBy: signedByWithKeys(s, keys)}} } +
+    extraSources.map { s => {{source: s, signedBy: withExtraKeys(s, keys)}} }
+  let usable = entries
+    .filter { e => readsBinaries(e.source, arch) }
+    .map { e => {{source: forResolver(e.source, arch), signedBy: e.signedBy}} }
+  if (usable.isEmpty) {
+    raise "no APT source offers binary packages for " + arch
+  }
+
+  # Each repository becomes one directory of a local file: mirror.
+  let uris = usable.flatMap { e => e.source.uris }.uniq
+  let mirrorID(uri: String!): String! { "r" + toString(uris.indexOf(uri)) }
+  let distDir(suite: String!): String! {
+    if (suite.hasSuffix("/")) { suite.trimPrefix("./").trimPrefix("/") } else { "dists/" + suite + "/" }
+  }
+  let dists = usable.flatMap { e =>
+    e.source.uris.flatMap { uri => e.source.suites.map { suite => {{uri: uri, suite: suite}} } }
+  }.uniq
+
+  # One chain of withFile calls, so that the InRelease files download in parallel.
+  let releases = dists.reduce(Dagger.directory) { dir, d =>
+    let path = distDir(d.suite) + "InRelease"
+    dir.withFile(mirrorID(d.uri) + "/" + path, http(d.uri + "/" + path))
+  }
+
+  let indexes = dists.flatMap { d =>
+    let prefix = distDir(d.suite)
+    let release = releases.file(mirrorID(d.uri) + "/" + prefix + "InRelease").contents
+    let byHash = release.containsMatch(`(?m)^Acquire-By-Hash:[ \t]*yes`)
+    let bases = if (d.suite.hasSuffix("/")) {
+      ["Packages"]
+    } else {
+      let components = usable
+        .filter { e => e.source.uris.contains(d.uri) and e.source.suites.contains(d.suite) }
+        .flatMap { e => e.source.components }
+        .uniq
+      let archs = if (release.containsMatch(`(?m)^No-Support-for-Architecture-all:.*\bPackages\b`)) {
+        [arch]
+      } else {
+        [arch, "all"]
+      }
+      components.flatMap { c => archs.map { a => c + "/binary-" + a + "/Packages" } }
+    }
+    let found = bases.flatMap { base =>
+      let index = [".xz", ".gz", ".zst", ""]
+        .map { ext => {{rel: base + ext, sha256: hashOf(release, base + ext)}} }
+        .find { i => i.sha256 != "" }
+      if (index == null) {
+        [] :: [AptIndex!]!
+      } else {
+        let dir = index.rel.replaceMatches(`[^/]*$`, "")
+        let hashed = dir + "by-hash/SHA256/" + index.sha256
+        let mirrored = mirrorID(d.uri) + "/" + prefix
+        [AptIndex(
+          url: d.uri + "/" + prefix + (if (byHash) { hashed } else { index.rel }),
+          path: mirrored + index.rel,
+          byHashPath: if (byHash) { mirrored + hashed } else { "" },
+          sha256: index.sha256,
+        )]
+      }
+    }
+    if (found.isEmpty) {
+      raise "no package index for " + arch + " in " + d.uri + " " + d.suite
+    }
+    found
+  }
+
+  let mirror = indexes.reduce(releases) { dir, i =>
+    let file = http(i.url, checksum: "sha256:" + i.sha256)
+    let next = dir.withFile(i.path, file)
+    if (i.byHashPath == "") { next } else { next.withFile(i.byHashPath, file) }
+  }
+
+  let stanzas = usable.map { e =>
+    renderSource(e.source, e.source.uris.map { u => "file:/mirror/" + mirrorID(u) }, [arch], e.signedBy)
+  }.join("\n")
+
+  let prepared = keys.reduce(
+    helper
+      .withMountedFile("/usr/share/keyrings/debian-archive-keyring.pgp", currentModule.source.file("keyrings/debian-archive-keyring.pgp"))
+      .withMountedFile("/usr/share/keyrings/ubuntu-archive-keyring.gpg", currentModule.source.file("keyrings/ubuntu-archive-keyring.gpg"))
+  ) { ctr, k => ctr.withMountedFile(keyPath(k), k.file) }
+
+  # The later steps chain off this one, so they share its package cache.
+  let update = prepared
+    .withMountedFile("/opt/resolve.sh", currentModule.source.file("scripts/resolve.sh"))
+    .withMountedDirectory("/mirror", mirror)
+    .withEnvVariable("ARCH", arch)
+    .withEnvVariable("SOURCES", stanzas)
+    .withEnvVariable("MIRRORS", uris.map { u => mirrorID(u) + "\t" + u }.join("\n"))
+    .withEnvVariable("KEYS", keys.map { k => k.name }.join(", "))
+    .withEnvVariable("MODE", "update")
+  let updated = resolved(update, "apt-get update failed")
+
+  if (!withBase) {
+    if (packages.isEmpty) {
+      AptPlan(base: [], app: [], extendedStates: "", early: [])
+    } else {
+      let flat = solved(updated
+        .withEnvVariable("MODE", "directory")
+        .withEnvVariable("SPECS", packages.join("\n")))
+      AptPlan(base: [], app: parsePlan(flat.file("/out/plan.tsv").contents), extendedStates: "", early: [])
+    }
+  } else {
+    # Only exact pins can change what Base is, so only they are passed on. Adding
+    # an unpinned package then leaves this step cached.
+    let base = solved(updated
+      .withEnvVariable("MODE", "base")
+      .withEnvVariable("PATTERN", if (apt) { "?essential" } else { "?and(?essential,?not(?exact-name(apt)))" })
+      .withEnvVariable("SPECS", packages.filter { p => p.contains("=") }.sort.join("\n")))
+    let basePackages = parsePlan(base.file("/out/plan.tsv").contents)
+    if (packages.isEmpty) {
+      AptPlan(base: basePackages, app: [], extendedStates: "", early: [])
+    } else {
+      let app = solved(updated
+        .withMountedFile("/base-status", base.file("/out/synth-status"))
+        .withEnvVariable("MODE", "app")
+        .withEnvVariable("MARK", if (apt) { "1" } else { "" })
+        .withEnvVariable("SPECS", packages.join("\n")))
+      AptPlan(
+        base: basePackages,
+        app: parsePlan(app.file("/out/plan.tsv").contents),
+        extendedStates: if (apt) { app.file("/out/extended_states").contents } else { "" },
+        early: app.file("/out/early").contents.split("\n").filter { name => name != "" },
+      )
+    }
+  }
+}
+
+"""
+Run one resolve step, and fail with what apt said when it fails.
+"""
+let solved(step: Container!): Container! {
+  resolved(step, "apt could not resolve the packages")
+}
+
+"""
+A failed step is an error, so it is not cached and the next run tries it again.
+"""
+let resolved(step: Container!, failure: String!): Container! {
+  step.withExec(["bash", "/opt/resolve.sh"]).sync rescue {
+    err: GraphQLError => raiseStepError(err, failure)
+  }
+}
+
+# An error without stderr, such as a failed download, is raised as it is.
+let raiseStepError(err: GraphQLError!, failure: String!): Container! {
+  let stderr = ((JSON.decode(err.extensions) :: {{stderr: String}}).stderr ?? "") rescue ""
+  if (stderr == "") {
+    raise err
+  }
+  raise failure + ":\n" + stderr
+}
+
+let hashOf(release: String!, path: String!): String! {
+  let escaped = path.replaceMatches(`[.+]`, `\$0`)
+  let m = release.match(`(?m)^ ([0-9a-f]{64})[ \t]+[0-9]+[ \t]+${escaped}$`)
+  if (m == null) { "" } else { m.captures[0]! }
+}
+
+let parsePlan(tsv: String!): [ResolvedPackage!]! {
+  tsv.split("\n").filter { line => line != "" }.map { line =>
+    let f = line.split("\t")
+    ResolvedPackage(name: f[0]!, version: f[1]!, arch: f[2]!, url: f[3]!, sha256: f[4]!, filename: f[5]!)
+  }
+}

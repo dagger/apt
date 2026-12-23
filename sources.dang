@@ -1,0 +1,201 @@
+# Reading and writing APT source definitions, in the deb822 (.sources) and one-line formats.
+
+"""
+One entry of an APT source list: a deb822 paragraph, or one one-line entry.
+"""
+type AptSource {
+  types: [String!]!
+  uris: [String!]!
+  suites: [String!]!
+  components: [String!]!
+  architectures: [String!]!
+  """
+  The Signed-By value as written, or "" when the entry has none.
+  """
+  signedBy: String!
+  enabled: Boolean!
+  """
+  The entry's other fields, each as one rendered "Name: value".
+  """
+  options: [String!]!
+}
+
+"""
+An extra signing key, under the file name it gets in /etc/apt/keyrings.
+"""
+type AptKey {
+  name: String!
+  file: File!
+}
+
+let words(text: String!): [String!]! {
+  text.splitMatches(`[\s,]+`).filter { w => w != "" }
+}
+
+"""
+Parse source definitions: either one-line "deb ..." entries or deb822 paragraphs.
+"""
+let parseSources(text: String!): [AptSource!]! {
+  let body = text.replace("\r", "").replaceMatches(`(?m)^#.*(?:\n|$)`, "")
+  if (body.containsMatch(`^\s*(?:deb|deb-src)[ \t]`)) {
+    body
+      .split("\n")
+      .map { line => line.replaceMatches(`(?:^|\s)#.*$`, "").trimSpace }
+      .filter { line => line != "" }
+      .map { line => parseOneLine(line) }
+  } else {
+    body
+      .splitMatches(`\n(?:[ \t]*\n)+`)
+      .filter { paragraph => paragraph.trimSpace != "" }
+      .map { paragraph => parseStanza(paragraph) }
+  }
+}
+
+let parseStanza(paragraph: String!): AptSource! {
+  # A value runs on over the following lines that start with a space, as an inline Signed-By key does.
+  let fields = paragraph
+    .matchAll(`(?m)^([^\s:#][^:\n]*):[ \t]*(.*(?:\n[ \t].*)*)`)
+    .map { m => {{name: m.captures[0]!.trimSpace, value: m.captures[1]!.trimRight(" \t\n")}} }
+  let value(name: String!): String! {
+    fields.filter { f => f.name.toLower == name }.map { f => f.value }.join(" ")
+  }
+  let known = ["types", "uris", "suites", "components", "architectures", "signed-by", "enabled"]
+  checkedSource(AptSource(
+    types: words(value("types")),
+    uris: words(value("uris")).map { u => u.trimRight("/") },
+    suites: words(value("suites")),
+    components: words(value("components")),
+    architectures: words(value("architectures")),
+    signedBy: value("signed-by"),
+    # The words apt reads as false.
+    enabled: !["no", "false", "without", "off", "disable", "0"].contains(value("enabled").toLower),
+    options: fields.filter { f => !known.contains(f.name.toLower) }.map { f => f.name + ": " + f.value },
+  ), paragraph)
+}
+
+let parseOneLine(line: String!): AptSource! {
+  let m = line.match(`^(deb|deb-src)\s+(?:\[([^\]]*)\]\s*)?(\S+)\s+(\S+)((?:\s+\S+)*)$`)
+  if (m == null) {
+    raise "invalid one-line APT source: " + line
+  }
+  let settings = m.captures[1]!
+    .splitMatches(`\s+`)
+    .filter { o => o != "" }
+    .map { o =>
+      let parts = o.split("=", limit: 2)
+      if (parts.length != 2) {
+        raise "invalid option " + o + " in APT source: " + line
+      }
+      {{name: parts[0]!.toLower, value: parts[1]!.replace(",", " ")}}
+    }
+  let value(name: String!): String! {
+    settings.filter { s => s.name == name }.map { s => s.value }.join(" ")
+  }
+  let known = ["arch", "signed-by"]
+  checkedSource(AptSource(
+    types: [m.captures[0]!],
+    uris: [m.captures[2]!.trimRight("/")],
+    suites: [m.captures[3]!],
+    components: words(m.captures[4]!),
+    architectures: words(value("arch")),
+    signedBy: value("signed-by"),
+    enabled: true,
+    options: settings.filter { s => !known.contains(s.name) }.map { s => s.name + ": " + s.value },
+  ), line)
+}
+
+let checkedSource(source: AptSource!, text: String!): AptSource! {
+  if (source.enabled) {
+    if (source.types.isEmpty or source.uris.isEmpty or source.suites.isEmpty) {
+      raise "APT source needs Types, URIs and Suites:\n" + text
+    }
+    let flat = source.suites.filter { s => s.hasSuffix("/") }.length
+    if (flat != 0 and (flat != source.suites.length or !source.components.isEmpty)) {
+      raise "APT source mixes a flat repository (a suite ending in /) with suites or components:\n" + text
+    }
+    if (flat == 0 and source.components.isEmpty) {
+      raise "APT source needs Components:\n" + text
+    }
+  }
+  source
+}
+
+"""
+Whether apt would read binary packages for arch from this entry.
+"""
+let readsBinaries(source: AptSource!, arch: String!): Boolean! {
+  source.enabled and source.types.contains("deb") and
+    (source.architectures.isEmpty or source.architectures.contains(arch))
+}
+
+"""
+One deb822 paragraph. The URIs and architectures are given separately, so that
+the resolver can point an entry at its local mirror.
+"""
+let renderSource(source: AptSource!, uris: [String!]!, architectures: [String!]!, signedBy: String!): String! {
+  let lines = [
+    "Types: " + source.types.join(" "),
+    "URIs: " + uris.join(" "),
+    "Suites: " + source.suites.join(" "),
+  ]
+  let components = if (source.components.isEmpty) { [] :: [String!]! } else { ["Components: " + source.components.join(" ")] }
+  let archs = if (architectures.isEmpty) { [] :: [String!]! } else { ["Architectures: " + architectures.join(" ")] }
+  let key = if (signedBy == "") {
+    [] :: [String!]!
+  } else if (signedBy.hasPrefix("\n")) {
+    ["Signed-By:" + signedBy]
+  } else {
+    ["Signed-By: " + signedBy]
+  }
+  (lines + components + archs + key + source.options).join("\n") + "\n"
+}
+
+"""
+Name the extra keys. apt tells the two key formats apart by the file name.
+"""
+let namedKeys(files: [File!]!): [AptKey!]! {
+  files.reduce([] :: [AptKey!]!) { keys, file =>
+    let stem = file.name.replaceMatches(`\.(?:asc|gpg|pgp|key|pub)$`, "").replaceMatches(`[^A-Za-z0-9._-]`, "-")
+    let suffix = if (file.contents.contains("-----BEGIN PGP")) { ".asc" } else { ".gpg" }
+    let name = if (stem == "") { "key" } else { stem }
+    let taken = keys.any { k => keyStem(k.name) == name }
+    let unique = if (taken) { name + "-" + toString(keys.length) } else { name }
+    keys + [AptKey(name: unique + suffix, file: file)]
+  }
+}
+
+let keyStem(path: String!): String! {
+  path.replaceMatches(`^.*/`, "").replaceMatches(`\.(?:asc|gpg|pgp|key|pub)$`, "")
+}
+
+let keyPath(key: AptKey!): String! {
+  "/etc/apt/keyrings/" + key.name
+}
+
+"""
+The entry's Signed-By with the paths of extra keys pointed at where the module
+puts them. A path matches a key by file name, without its extension.
+"""
+let signedByWithKeys(source: AptSource!, keys: [AptKey!]!): String! {
+  if (source.signedBy.contains("-----BEGIN")) {
+    source.signedBy
+  } else {
+    words(source.signedBy)
+      .map { path =>
+        let found = keys.find { k => keyStem(k.name) == keyStem(path) }
+        if (found == null) { path } else { keyPath(found) }
+      }
+      .join(" ")
+  }
+}
+
+"""
+Entries from extraRepositories: one without Signed-By is verified with the extra keys.
+"""
+let withExtraKeys(source: AptSource!, keys: [AptKey!]!): String! {
+  if (source.signedBy == "") {
+    keys.map { k => keyPath(k) }.join(" ")
+  } else {
+    signedByWithKeys(source, keys)
+  }
+}

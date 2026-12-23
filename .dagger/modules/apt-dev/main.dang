@@ -1,0 +1,131 @@
+"""
+Checks of the apt module.
+"""
+type AptDev {
+  """
+  Packages from signed third-party repositories install: a dists/ repository
+  with an armored key and a flat one with a binary key, both without by-hash.
+  apt-get inside the container can use them too.
+  """
+  thirdPartyRepositories: Void @check {
+    let server = repositories.asService(args: ["python3", "-m", "http.server", "8080", "--directory", "/srv"]).start
+    let url = "http://" + server.hostname + ":8080"
+    let armored = repositories.file("/keys/thirdparty.asc")
+    let binary = repositories.file("/keys/thirdparty.gpg")
+
+    # A one-line entry whose signed-by names the key file by another path.
+    let installed = apt(
+      sources: debian,
+      packages: ["dagger-hello", "dagger-needy", "dagger-takeover", "dagger-usrlink", "dagger-victim", "dagger-watched", "dagger-zlink"],
+      extraRepositories: ["deb [signed-by=/usr/share/keyrings/thirdparty.gpg] " + url + "/repo stable main"],
+      extraKeys: [armored],
+      enableApt: true,
+    )
+    let output = installed.container
+      .withServiceBinding(server.hostname, server)
+      .withExec(["sh", "-exc", """
+        # Other packages link to both commands from /bin.
+        dagger-hello
+        dagger-libhello
+        # A trigger on a path with brackets ran, and the preinst of an
+        # Architecture: all package was told "all".
+        test "$(cat /var/lib/dagger-triggered)" = "/usr/share/dagger[1]"
+        test "$(cat /var/lib/dagger-preinst-arch)" = all
+        # A preinst diverted a Base file and another package's file, and its own
+        # package's directory is still filled.
+        test "$(hostname)" = "dagger-takeover 1.0"
+        head -c 4 /usr/bin/hostname.distrib | grep -q ELF
+        test "$(dagger-victim)" = "dagger-takeover 1.0"
+        test "$(dagger-victim.distrib)" = "dagger-victim 1.0"
+        test -f /usr/share/dagger-takeover/file
+        # A preinst found what it Pre-Depends on.
+        test "$(cat /var/lib/dagger-needy)" = "dagger-helper 1.0"
+        # The machine id a postinst picked is not part of the image.
+        test -f /etc/machine-id
+        test ! -s /etc/machine-id
+        # Every file dpkg records is there, with its package's content.
+        test -z "$(dpkg -V | grep -v '^??5?????? c ')"
+        jq --version
+        test -z "$(dpkg --audit)"
+        cat /etc/apt/sources.list.d/extra.sources
+        apt-get update -qq
+        apt-get remove -y -qq dagger-hello > /dev/null
+        apt-get install -y -qq dagger-hello > /dev/null
+        apt-cache policy dagger-libhello
+      """])
+      .stdout
+    print(output)
+    assert { output.contains("dagger-hello 1:1.0+test") }
+    assert { output.contains("Signed-By: /etc/apt/keyrings/thirdparty.asc") }
+    assert { output.contains(url + "/repo stable/main") }
+
+    let pins = installed.resolve
+    assert { pins.contains("dagger-hello=1:1.0+test") }
+
+    # A deb822 entry and a flat repository, both without Signed-By, with $(ARCH)
+    # in its URI. A disabled entry points at nothing. Debian's entry also asks
+    # for source packages, which only the container's apt needs.
+    let flat = apt(
+      sources: debian.replace("Types: deb", "Types: deb deb-src"),
+      packages: ["dagger-flat"],
+      extraRepositories: [
+        "Types: deb\nURIs: " + url + "/flat/$(ARCH)\nSuites: ./\n",
+        "Types: deb\nURIs: http://missing.invalid\nSuites: ./\nEnabled: false\n",
+      ],
+      extraKeys: [binary],
+    ).container.withExec(["dagger-flat"]).stdout
+    assert { flat == "dagger-flat 2.0\n" }
+
+    # Without the key the signature check fails.
+    let unsigned = {
+      apt(sources: debian, packages: ["dagger-flat"], extraRepositories: ["deb " + url + "/flat ./"]).resolve.join(" ")
+    } rescue { err: Error! => err.message }
+    print(unsigned)
+    assert { unsigned.contains("apt-get update failed") }
+
+    # A Signed-By that names no key given is reported with the names that were.
+    let misnamed = {
+      apt(
+        sources: debian,
+        packages: ["dagger-flat"],
+        extraRepositories: ["deb [signed-by=/etc/apt/keyrings/docker.asc] " + url + "/flat ./"],
+        extraKeys: [binary],
+      ).resolve.join(" ")
+    } rescue { err: Error! => err.message }
+    print(misnamed)
+    assert { misnamed.contains("/etc/apt/keyrings/docker.asc") }
+    assert { misnamed.contains("thirdparty.gpg") }
+    null
+  }
+
+  """
+  A package that conflicts with a Base package is refused, and the error names
+  both.
+  """
+  conflictsWithBase: Void @check {
+    let server = repositories.asService(args: ["python3", "-m", "http.server", "8080", "--directory", "/srv"]).start
+    let message = {
+      apt(
+        sources: debian,
+        packages: ["dagger-noawk"],
+        extraRepositories: ["deb http://" + server.hostname + ":8080/repo stable main"],
+        extraKeys: [repositories.file("/keys/thirdparty.asc")],
+      ).resolve.join(" ")
+    } rescue { err: Error! => err.message }
+    print(message)
+    assert { message.contains("dagger-noawk") }
+    assert { message.contains("mawk") }
+    null
+  }
+
+  let debian: String! {
+    "Types: deb\nURIs: https://deb.debian.org/debian\nSuites: trixie\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n"
+  }
+
+  let repositories: Container! {
+    container
+      .from("docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979")
+      .withExec(["bash", "-c", currentModule.source.file("make-repo.sh").contents])
+      .withExposedPort(8080)
+  }
+}
