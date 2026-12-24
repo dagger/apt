@@ -118,6 +118,17 @@ type AptDev {
     null
   }
 
+  """
+  An exported image holds the same root as the container does in the engine:
+  imported again, it runs a program from an installed package.
+  """
+  exportedImage: Void @check {
+    let image = apt(sources: debian, packages: ["hello"]).container.asTarball
+    let output = Dagger.container.import(image).withExec(["hello"]).stdout
+    assert { output == "Hello, world!\n" }
+    null
+  }
+
   let debian: String! {
     "Types: deb\nURIs: https://deb.debian.org/debian\nSuites: trixie\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n"
   }
