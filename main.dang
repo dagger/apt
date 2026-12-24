@@ -151,11 +151,18 @@ type Apt {
   }
 
   let skeleton: Directory! {
-    helper
-      .withMountedFile("/opt/skel.sh", currentModule.source.file("scripts/skel.sh"))
-      .withEnvVariable("ARCH", arch)
-      .withExec(["bash", "/opt/skel.sh"])
-      .directory("/out/skel")
+    # Copying onto an empty directory looks redundant, but every root is built on
+    # this one, and it must not be a subdirectory of the helper's filesystem. The
+    # engine exports and publishes a rootfs that is a subdirectory as the whole
+    # filesystem around it, so the image would hold the helper.
+    Dagger.directory.withDirectory(
+      "/",
+      helper
+        .withMountedFile("/opt/skel.sh", currentModule.source.file("scripts/skel.sh"))
+        .withEnvVariable("ARCH", arch)
+        .withExec(["bash", "/opt/skel.sh"])
+        .directory("/out/skel"),
+    )
   }
 
   """
